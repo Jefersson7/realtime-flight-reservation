@@ -1,4 +1,4 @@
-import { forwardRef, Inject } from '@nestjs/common';
+import { forwardRef, Inject, Logger, OnModuleDestroy } from '@nestjs/common';
 import {
   ConnectedSocket,
   MessageBody,
@@ -30,7 +30,9 @@ import { ReleaseSeatUseCase } from '../seats/application/release-seat.use-case';
 // toward `realtime` (see ADR-003) — the gateway acts as a WS "controller"
 // for seats/application, same as any HTTP controller would.
 @WebSocketGateway({ cors: { origin: process.env.FRONTEND_URL } })
-export class RealtimeGateway implements RealtimeNotifierPort {
+export class RealtimeGateway implements RealtimeNotifierPort, OnModuleDestroy {
+  private readonly logger = new Logger(RealtimeGateway.name);
+
   @WebSocketServer()
   server: Server;
 
@@ -127,7 +129,18 @@ export class RealtimeGateway implements RealtimeNotifierPort {
   // fires within the same instant the lock would expire.
   private scheduleAutoRelease(flightId: string, seatId: string, clientId: string): void {
     this.cancelAutoRelease(seatId);
-    const timer = setTimeout(() => void this.autoReleaseSeat(flightId, seatId, clientId), SEAT_LOCK_TTL_SECONDS * 1000);
+    const timer = setTimeout(
+      () =>
+        void this.autoReleaseSeat(flightId, seatId, clientId).catch((error) => {
+          // A Redis outage must not become an unhandled rejection (which can
+          // terminate the process depending on the Node.js configuration).
+          this.logger.error(
+            `Could not auto-release seat ${seatId} on flight ${flightId}`,
+            error instanceof Error ? error.stack : String(error),
+          );
+        }),
+      SEAT_LOCK_TTL_SECONDS * 1000,
+    );
     this.autoReleaseTimers.set(seatId, timer);
   }
 
@@ -137,6 +150,11 @@ export class RealtimeGateway implements RealtimeNotifierPort {
       clearTimeout(timer);
       this.autoReleaseTimers.delete(seatId);
     }
+  }
+
+  onModuleDestroy(): void {
+    this.autoReleaseTimers.forEach((timer) => clearTimeout(timer));
+    this.autoReleaseTimers.clear();
   }
 
   private async autoReleaseSeat(flightId: string, seatId: string, clientId: string): Promise<void> {

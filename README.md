@@ -128,7 +128,23 @@ transaction that:
 
 The Redis key is then removed and `seat:occupied` is broadcast to the flight room. The Redis lock and
 the database transaction are two independent guards: the first serializes temporary reservations, the
-second closes the race window at the exact moment a lock expires.
+second closes the race window at the exact moment a lock expires. Releasing the Redis key after the
+transaction is best-effort: a Redis failure is logged and does not fail a booking that is already
+durable.
+
+### PNR generation and retry
+
+A PNR is a six-character code drawn from a 32-symbol alphabet and stored under a global unique
+constraint. A collision raises SQLSTATE `23505`, and PostgreSQL responds by aborting the current
+transaction. Retrying the insert inside that same transaction would therefore fail with `25P02`
+("current transaction is aborted"), which is why the retry wraps the **entire** transaction instead.
+
+Each attempt opens a fresh transaction, generates a new PNR and re-acquires the seat row lock. The
+loop is bounded to five attempts, and only unique violations are retried; any other failure —
+including the occupied-seat conflict — surfaces immediately. Savepoints or
+`INSERT ... ON CONFLICT DO NOTHING` could keep the original transaction alive, but they add
+driver-specific SQL for a low-probability case. Restarting a short, database-only transaction is
+simpler and equally correct.
 
 ### Reconnection
 
@@ -249,12 +265,12 @@ cd frontend
 npm run build
 ```
 
-The backend currently has **21 unit tests across 6 suites**, covering:
+The backend currently has **22 unit tests across 6 suites**, covering:
 
 - flight search filters and flight mapping;
 - flight status updates and notification;
 - seat blocking and release use cases;
-- booking confirmation rules (ownership, occupied seat, expired lock);
+- booking confirmation rules (ownership, occupied seat, expired lock, Redis failure during release);
 - flight DTO mapping.
 
 There are no frontend unit tests or automated end-to-end tests yet. The manual flow is: search a
@@ -300,6 +316,7 @@ tab update.
 | **PostgreSQL for durable state** | Bookings and permanent seat occupancy need transactions and durable storage. |
 | **Stable `clientId` instead of socket id** | A reconnection creates a new socket but must not lose the reservation. |
 | **Block-first seat switching** | Prevents the user from ending up with zero seats when another passenger wins the race. |
+| **PNR retry around the transaction** | PostgreSQL aborts a transaction after a unique violation, so every retry must start from a clean transaction. |
 | **In-process Socket.io** | Simplest correct design for a single-instance demo; documented scaling path if needed. |
 | **Shared contracts in `shared/`** | One source of truth for HTTP DTOs, enums and WebSocket payloads. |
 
@@ -317,7 +334,8 @@ These are deliberate scope boundaries, not hidden gaps:
 - **No database migrations.** TypeORM `synchronize` is enabled outside production. A production
   deployment would need migrations and a controlled seed strategy.
 - **No frontend tests, E2E suite or concurrency integration test yet.** The double-booking guard is
-  implemented and unit-tested at the use-case level, but not exercised by an automated race test.
+  implemented and unit-tested at the use-case level, but not exercised by an automated race test. The
+  PNR retry path also needs a real PostgreSQL instance to be tested end to end.
 - **No WebSocket payload validation.** HTTP payloads are validated with `class-validator`; Socket.io
   payloads are currently trusted.
 - **Flight status is not enforced when blocking or confirming.** The UI disables unavailable flights,

@@ -1,4 +1,4 @@
-import { ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { Repository } from 'typeorm';
 import { BookingStatus, CabinClass, SeatStatus } from '@shared/enums';
 import { Flight } from '../../flights/domain/flight.entity';
@@ -87,6 +87,10 @@ describe('ConfirmBookingUseCase', () => {
       bookingRepository,
       notifier,
     );
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   it('throws NotFoundException when the flight does not exist', async () => {
@@ -179,5 +183,20 @@ describe('ConfirmBookingUseCase', () => {
 
     await expect(useCase.execute(command)).resolves.toBeDefined();
     expect(notifier.notifySeatOccupied).toHaveBeenCalled();
+  });
+
+  it('does not fail the confirmation when Redis is unavailable while releasing the lock', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    flightRepository.findOne.mockResolvedValue(makeFlight());
+    seatRepository.findById.mockResolvedValue(makeSeat());
+    seatLock.getOwners.mockResolvedValue(
+      new Map([['s1', { ownerId: 'client-1', expiresAt: new Date().toISOString() }]]),
+    );
+    bookingRepository.confirmBooking.mockResolvedValue(makeBooking());
+    seatLock.release.mockRejectedValue(new Error('redis unavailable'));
+
+    await expect(useCase.execute(command)).resolves.toBeDefined();
+    expect(notifier.notifySeatOccupied).toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
   });
 });

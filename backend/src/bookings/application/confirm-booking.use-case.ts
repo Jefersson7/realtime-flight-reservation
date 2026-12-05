@@ -3,6 +3,7 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -29,6 +30,8 @@ export interface ConfirmBookingCommand {
 
 @Injectable()
 export class ConfirmBookingUseCase {
+  private readonly logger = new Logger(ConfirmBookingUseCase.name);
+
   constructor(
     // Read-only lookup for the flight price — direct repository injection,
     // no port, same rationale FlightsService already documents (ADR-003).
@@ -80,8 +83,17 @@ export class ConfirmBookingUseCase {
 
     // Best-effort: the transaction above is the real source of truth for
     // "this seat is taken now", so a Redis key that already expired
-    // concurrently must not fail an otherwise-successful confirmation.
-    await this.seatLock.release(seatId, clientId);
+    // concurrently — or a Redis outage right after the commit — must not
+    // fail an otherwise-successful confirmation.
+    try {
+      await this.seatLock.release(seatId, clientId);
+    } catch (error) {
+      this.logger.warn(
+        `Could not release the Redis lock for seat ${seatId} after confirming booking ${booking.pnr}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
     this.realtimeNotifier.notifySeatOccupied({ flightId, seatId, pnr: booking.pnr });
 
     return toBookingDto(booking);
