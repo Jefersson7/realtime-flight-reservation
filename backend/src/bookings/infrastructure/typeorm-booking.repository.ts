@@ -19,18 +19,23 @@ export class TypeOrmBookingRepository implements BookingRepositoryPort {
   constructor(private readonly dataSource: DataSource) {}
 
   async confirmBooking(input: ConfirmBookingInput): Promise<Booking> {
-    return this.dataSource.transaction(async (manager) => {
-      const seat = await manager.findOne(Seat, {
-        where: { id: input.seatId },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (!seat || seat.status === SeatStatus.OCCUPIED) {
-        throw new ConflictException(`Seat ${input.seatNumber} is already occupied`);
-      }
+    // The retry has to wrap the whole transaction: in PostgreSQL a unique
+    // violation aborts the current transaction, so retrying a save inside
+    // the same one would fail with "current transaction is aborted". Each
+    // attempt therefore opens a fresh transaction and rolls back cleanly.
+    let lastError: unknown;
 
-      let lastError: unknown;
-      for (let attempt = 0; attempt < MAX_PNR_ATTEMPTS; attempt++) {
-        try {
+    for (let attempt = 0; attempt < MAX_PNR_ATTEMPTS; attempt++) {
+      try {
+        return await this.dataSource.transaction(async (manager) => {
+          const seat = await manager.findOne(Seat, {
+            where: { id: input.seatId },
+            lock: { mode: 'pessimistic_write' },
+          });
+          if (!seat || seat.status === SeatStatus.OCCUPIED) {
+            throw new ConflictException(`Seat ${input.seatNumber} is already occupied`);
+          }
+
           const booking = manager.create(Booking, {
             pnr: generatePnr(),
             flightId: input.flightId,
@@ -43,17 +48,26 @@ export class TypeOrmBookingRepository implements BookingRepositoryPort {
           const saved = await manager.save(Booking, booking);
           await manager.update(Seat, input.seatId, { status: SeatStatus.OCCUPIED });
           return saved;
-        } catch (error) {
-          // Only a PNR collision is worth retrying with a freshly generated
-          // code; any other failure should surface immediately.
-          if ((error as { code?: string }).code === POSTGRES_UNIQUE_VIOLATION) {
-            lastError = error;
-            continue;
-          }
-          throw error;
+        });
+      } catch (error) {
+        // Only a PNR collision is worth retrying with a freshly generated
+        // code; any other failure (including the occupied-seat conflict)
+        // should surface immediately.
+        if (this.isUniqueViolation(error)) {
+          lastError = error;
+          continue;
         }
+        throw error;
       }
-      throw lastError instanceof Error ? lastError : new Error('No se pudo generar un PNR único');
-    });
+    }
+
+    throw lastError instanceof Error ? lastError : new Error('No se pudo generar un PNR único');
+  }
+
+  private isUniqueViolation(error: unknown): boolean {
+    const code =
+      (error as { code?: string }).code ??
+      (error as { driverError?: { code?: string } }).driverError?.code;
+    return code === POSTGRES_UNIQUE_VIOLATION;
   }
 }
