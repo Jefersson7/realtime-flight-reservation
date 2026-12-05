@@ -1,5 +1,7 @@
 # Real-time Flight Reservation
 
+[![CI](https://github.com/Jefersson7/realtime-flight-reservation/actions/workflows/ci.yml/badge.svg)](https://github.com/Jefersson7/realtime-flight-reservation/actions/workflows/ci.yml)
+
 A full-stack demo of an airline seat reservation system where seat availability and flight status
 update in real time for every connected client. The core problem is preventing double booking while
 multiple passengers compete for the same seat.
